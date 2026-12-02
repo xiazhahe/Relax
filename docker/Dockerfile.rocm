@@ -54,6 +54,39 @@ COPY docker/patch/sglang-router /tmp/router-patch
 COPY docker/scripts/build_sglang_router.sh /tmp/build_sglang_router.sh
 RUN bash /tmp/build_sglang_router.sh /tmp/router-patch /opt/router-wheels
 
+# ROCm 10.0's ROCr frees the KFD allocation behind VMM shareable handles, so after a colocate
+# weight sync a rollout engine with one GPU per engine can read stale weights; ROCm 10.1 has the fix
+# (ROCm/rocm-systems#9908). Rebuild only libhsa-runtime64 from the base's ROCr source with it.
+FROM base-${GPU_ARCH} as rocr_builder
+
+ARG ROCR_BASE_COMMIT=6b0e43f341195e203754e08f850e437ff2fc09f9
+# Consecutive commits on develop, oldest first.
+ARG ROCR_FIX_COMMITS="1e0287ee25bc79536fca9bfe4f2a8d7108008793 391ec91ede33dcf0ac1a784cbdd9aad9403f97a5"
+RUN test "$(cat /opt/rocm/.info/version)" = "10.0.0" && \
+    apt-get update && apt-get install -y --no-install-recommends \
+        cmake g++ git libdrm-dev libelf-dev libnuma-dev ninja-build pkg-config xxd && \
+    rm -rf /var/lib/apt/lists/* && \
+    git init -q /tmp/rocm-systems && cd /tmp/rocm-systems && \
+    git remote add origin https://github.com/ROCm/rocm-systems.git && \
+    git sparse-checkout set projects/rocr-runtime && \
+    git fetch -q --filter=blob:none --depth=1 origin "${ROCR_BASE_COMMIT}" && \
+    n=1 && for c in ${ROCR_FIX_COMMITS}; do last="$c"; n=$((n + 1)); done && \
+    git fetch -q --filter=blob:none --depth="$n" origin "$last" && \
+    git checkout -q "${ROCR_BASE_COMMIT}" && \
+    for c in ${ROCR_FIX_COMMITS}; do \
+      git diff "$c^" "$c" -- projects/rocr-runtime > /tmp/rocr-fix.patch && \
+      git apply --check /tmp/rocr-fix.patch && git apply /tmp/rocr-fix.patch || exit 1; \
+    done && \
+    grep -q 'handle->vaddr = mem;' projects/rocr-runtime/runtime/hsa-runtime/core/driver/kfd/amd_kfd_driver.cpp && \
+    cmake -G Ninja -S projects/rocr-runtime -B /tmp/rocr-build -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_SHARED_LIBS=ON -DCMAKE_PREFIX_PATH=/opt/rocm -DROCM_PATH=/opt/rocm \
+        -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ && \
+    cmake --build /tmp/rocr-build && \
+    lib="$(find /tmp/rocr-build -name 'libhsa-runtime64.so.1' | head -n1)" && \
+    readelf -d "$lib" | grep -q 'Library soname: \[libhsa-runtime64.so.1\]' && \
+    install -D -m0755 "$(readlink -f "$lib")" /opt/rocr/libhsa-runtime64.so.1 && \
+    rm -rf /tmp/rocm-systems /tmp/rocr-build
+
 FROM base-${GPU_ARCH} as relax
 
 SHELL ["/bin/bash", "-ceuxo", "pipefail"]
@@ -202,6 +235,18 @@ RUN python -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/router
         assert sglang_router.__version__ == b['version'] == '0.3.2+slime.dpaware'; \
         assert b['source_commit'] == '9daabcd801c861088d93b8ce8a2a831490ce4bee'; print(b)" && \
     rm -rf /tmp/router-wheels
+
+# Replace every real copy of the SDK's libhsa-runtime64 with the rocr_builder one, so no process
+# loads the stock ROCr; the dedup below then links the copies together.
+COPY --from=rocr_builder /opt/rocr/libhsa-runtime64.so.1 /tmp/libhsa-runtime64.so.1
+RUN SP="$(python3 -c 'import site; print(site.getsitepackages()[0])')"; n=0; \
+    for f in "$SP"/_rocm_sdk_*/lib/libhsa-runtime64.so*; do \
+      { [ -f "$f" ] && [ ! -L "$f" ]; } || continue; \
+      install -m0755 /tmp/libhsa-runtime64.so.1 "$f"; n=$((n + 1)); \
+    done; \
+    test "$n" -ge 1 && \
+    cmp /tmp/libhsa-runtime64.so.1 "$(readlink -f /opt/rocm/lib/libhsa-runtime64.so.1)" && \
+    rm /tmp/libhsa-runtime64.so.1
 
 # Collapse duplicate ROCm SDK libraries that could otherwise load twice (ROCm/TheRock#7818).
 RUN SP="$(python3 -c 'import site; print(site.getsitepackages()[0])')"; \
