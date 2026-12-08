@@ -87,3 +87,10 @@ bash scripts/training/text/run-qwen3-4B-8xgpu.sh
 | `SGLANG_RUST_BUILD_MODE` | `never` | 直接使用镜像中已编译好的 Rust radix-tree cache，而不是在每个新容器中重新编译。 |
 
 SGLang 基础镜像还通过 `SGLANG_USE_AITER=1` 启用了 aiter kernel。
+
+镜像还替换了基础镜像自带的 ROCr（`libhsa-runtime64.so.1`）。ROCm 10.0 的 ROCr 会提前释放进程间共享显存
+背后的分配，因此在 colocate 训练中同步权重后，单卡的 SGLang 引擎（`--rollout-num-gpus-per-engine 1`）
+可能读到过期的权重：部分张量被悄悄改掉，生成结果甚至变成 NaN。两张卡及以上的引擎通常不会触发，
+legacy IPC 也避免不了。镜像用基础镜像对应的 ROCm 10.0 源码加上上游修复
+（[ROCm/rocm-systems#9908](https://github.com/ROCm/rocm-systems/pull/9908)，已包含在 ROCm 10.1 中）重新编译了 ROCr。
+如果挂载或预加载其他 ROCr，请使用包含该修复的版本。
